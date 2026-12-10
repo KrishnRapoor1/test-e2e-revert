@@ -6,6 +6,8 @@ on:
 
 jobs:
   lint:
+    needs: [select-jobs]
+    if: ${{ !cancelled() && needs.select-jobs.outputs.run_lint != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -15,6 +17,15 @@ jobs:
       - run: pip install ruff && ruff check pyapp tests
 
   python-tests:
+    needs: [select-jobs]
+    if: ${{ !cancelled() && needs.select-jobs.outputs.run_python-tests != 'false' }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TURNSTILE_SELECT: "1"
+      TURNSTILE_SELECT_SUITE: python
+      TURNSTILE_SELECT_URL: https://select.withturnstile.com
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,9 +33,18 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements-dev.txt
+      - run: pip install -U turnstile-select
       - run: pytest -q
 
   web-tests:
+    needs: [select-jobs]
+    if: ${{ !cancelled() && needs.select-jobs.outputs.run_web-tests != 'false' }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TURNSTILE_SELECT_URL: https://select.withturnstile.com
+      TURNSTILE_SELECT_SUITE: web
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -35,9 +55,13 @@ jobs:
         with:
           node-version: "22"
       - run: npm ci
-      - run: npm test
+      - name: Install Turnstile Select
+        run: npm install --no-save --no-package-lock --prefix "$RUNNER_TEMP/turnstile-select" @withturnstile/select
+      - run: $RUNNER_TEMP/turnstile-select/node_modules/.bin/tu-select-js vitest
 
   web-build:
+    needs: [select-jobs]
+    if: ${{ !cancelled() && needs.select-jobs.outputs.run_web-build != 'false' }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -49,3 +73,27 @@ jobs:
           node-version: "22"
       - run: npm ci
       - run: npm run build
+  select-jobs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    if: github.event_name == 'pull_request'
+    permissions:
+      id-token: write
+    outputs:
+      run_lint: ${{ steps.plan.outputs.run_lint }}
+      run_python-tests: ${{ steps.plan.outputs.run_python-tests }}
+      run_web-tests: ${{ steps.plan.outputs.run_web-tests }}
+      run_web-build: ${{ steps.plan.outputs.run_web-build }}
+    steps:
+      - id: plan
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          token=$(curl -fsS --max-time 10 -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=turnstile-select" | jq -er .value) || { echo "turnstile-select jobs: no GitHub Actions OIDC token, so every job runs" >&2; exit 0; }
+          plan=$(jq -nc --arg pr "$PR_NUMBER" --arg job "$GITHUB_JOB" '{pr_number: ($pr | tonumber? // null), job: $job}' | curl -fsS --max-time 45 -X POST "${TURNSTILE_SELECT_URL%/}/v1/jobs/plan" -H "Authorization: Bearer $token" -H "content-type: application/json" --data @-) || { echo "turnstile-select jobs: could not reach Turnstile Select, so every job runs" >&2; exit 0; }
+          jq -r '(.run // {}) | to_entries[] | select((.key | test("^[A-Za-z_][A-Za-z0-9_-]*$")) and (.value | type == "boolean")) | "run_\(.key)=\(.value)"' <<<"$plan" >> "$GITHUB_OUTPUT"
+          jq -r '"turnstile-select jobs: \(.reason // "")"' <<<"$plan" >&2
+        env:
+          TURNSTILE_SELECT_URL: https://select.withturnstile.com
+          PR_NUMBER: ${{ github.event.pull_request.number }}
