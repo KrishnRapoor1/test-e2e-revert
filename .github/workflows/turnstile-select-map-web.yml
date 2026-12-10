@@ -1,0 +1,91 @@
+name: Turnstile Select test map (web)
+
+# Runs your Vitest job once with per-test coverage and uploads only a source
+# file -> tests map. Source code and coverage data never leave this job.
+# Copied from ci.yml -> web-tests by `tu-select-js init`. If you change how that job
+# installs or starts its tests, make the same change here.
+#
+# Checks every 2 hours and rebuilds only when main changed in the last
+# 3 hours (the extra hour covers late or dropped scheduled runs). The daily
+# 00:17 UTC run always rebuilds, however late GitHub starts it, so the map never
+# gets too old on a quiet repository. To check less often, change 2-22/2 to
+# 4-20/4; delete that line to rebuild only once a day.
+#
+# It also builds as soon as this file lands on main, so the first map is
+# ready right after the setup pull request merges, and again whenever the file changes.
+on:
+  schedule:
+    - cron: "17 0 * * *"
+    - cron: "17 2-22/2 * * *"
+  push:
+    branches: [main]
+    paths: [".github/workflows/turnstile-select-map-web.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: turnstile-select-map-web
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: read
+  id-token: write
+
+jobs:
+  changed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rebuild: ${{ steps.check.outputs.rebuild }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          age=$(( $(date +%s) - $(git log -1 --format=%ct) ))
+          if [ "${{ github.event.schedule }}" = "17 2-22/2 * * *" ] && [ "$age" -ge 10800 ]; then
+            echo "No commits to main in the last 3 hours, so the current map is kept."
+            echo "rebuild=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "rebuild=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  map:
+    needs: changed
+    if: needs.changed.outputs.rebuild == 'true'
+    timeout-minutes: 120
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci
+      - name: Install Turnstile Select
+        run: npm install --no-save --no-package-lock --prefix "$RUNNER_TEMP/turnstile-select" @withturnstile/select
+      - id: turnstile-select-tests-1
+        run: TURNSTILE_SELECT_COVERAGE_DIR="$RUNNER_TEMP/turnstile-select-coverage" TURNSTILE_SELECT_LATEST="$RUNNER_TEMP/turnstile-select/node_modules/@withturnstile/select" npm test
+        continue-on-error: true
+      - name: Use the import map if a test step failed
+        if: ${{ !cancelled() && (steps.turnstile-select-tests-1.outcome == 'failure') }}
+        run: |
+          echo "A test step failed, so its per-test coverage may be incomplete. This map reads imports only."
+          rm -rf "$RUNNER_TEMP/turnstile-select-coverage"
+      - name: Build the Turnstile Select map
+        if: ${{ !cancelled() }}
+        working-directory: "web"
+        run: $RUNNER_TEMP/turnstile-select/node_modules/.bin/tu-select-js map --out turnstile-map.json --coverage-dir "$RUNNER_TEMP/turnstile-select-coverage"
+        env:
+          TURNSTILE_SELECT_URL: https://select.withturnstile.com
+          TURNSTILE_SELECT_SUITE: web
+      - name: Upload the map
+        if: ${{ !cancelled() }}
+        working-directory: "web"
+        run: $RUNNER_TEMP/turnstile-select/node_modules/.bin/tu-select-js upload turnstile-map.json
+        env:
+          TURNSTILE_SELECT_URL: https://select.withturnstile.com
+          TURNSTILE_SELECT_SUITE: web

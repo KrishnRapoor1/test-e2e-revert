@@ -1,0 +1,73 @@
+name: Turnstile Select test map (python)
+
+# Runs the whole suite once with per-test coverage and uploads only a
+# file -> tests map. Source code and line data never leave this job.
+#
+# Checks every 2 hours and rebuilds only when main changed in the last
+# 3 hours (the extra hour covers late or dropped scheduled runs). The daily
+# 00:17 UTC run always rebuilds, however late GitHub starts it, so the map never
+# gets too old on a quiet repository. To check less often, change 2-22/2 to
+# 4-20/4; delete that line to rebuild only once a day.
+#
+# It also builds as soon as this file lands on main, so the first map is
+# ready right after the setup pull request merges, and again whenever the file changes.
+on:
+  schedule:
+    - cron: "17 0 * * *"
+    - cron: "17 2-22/2 * * *"
+  push:
+    branches: [main]
+    paths: [".github/workflows/turnstile-select-map-python.yml"]
+  workflow_dispatch:
+
+# A check that starts while a map is still building waits for it instead of cancelling it.
+concurrency:
+  group: turnstile-select-map-python
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  changed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rebuild: ${{ steps.check.outputs.rebuild }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          age=$(( $(date +%s) - $(git log -1 --format=%ct) ))
+          if [ "${{ github.event.schedule }}" = "17 2-22/2 * * *" ] && [ "$age" -ge 10800 ]; then
+            echo "No commits to main in the last 3 hours, so the current map is kept."
+            echo "rebuild=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "rebuild=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  map:
+    needs: changed
+    if: needs.changed.outputs.rebuild == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: "."
+    env:
+      TURNSTILE_SELECT_SUITE: python
+      TURNSTILE_SELECT_URL: https://select.withturnstile.com
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - run: pip install -U 'turnstile-select[map]' pytest-cov
+      # Keep the same install steps as your normal test job above this line.
+      - run: python -m pytest --cov=. --cov-context=test --cov-report= -p no:cacheprovider || true
+      - run: tu-select map --repo-root "$GITHUB_WORKSPACE" --coverage-root . --out turnstile-map.json
+      - run: tu-select upload turnstile-map.json
